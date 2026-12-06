@@ -1,8 +1,12 @@
-// Rubik's Cube near-optimal solver: Symmetry-reduced exact Phase-1 FlipSliceTwist
-// (16-fold D4h symmetry, 140.9M states packed into 2-bit mod-3 + 1-bit depth bitsets),
-// exact 8-Corner pruning (CornerPerm x Twist, 6.05M sym-states), and Sliding G1 Window
-// search (left-shifts r=0..6 across all 3 axes in both directions, ordered by total
-// non-G1 budget S = r + d1) with two-pass deterministic global work-budget scheduling.
+// Rubik's Cube near-optimal dual-subgroup solver (G1 + T1):
+//   1. Sliding G1 Window (<U,D,R2,L2,F2,B2>, 10-move subgroup, 3 axes x 2 dirs, r=0..6)
+//      with 16-fold D4h symmetry-reduced exact Phase-1 FlipSliceTwist (140.9M sym states
+//      packed into 2-bit mod-3 + 1-bit LE7/LE8/LE9 bitsets) and exact 8-Corner PDB (6.05M).
+//   2. Sliding Thistlethwaite T1 Window (<U,D,R,L,F2,B2>, 14-move subgroup, 3 axes x 2 dirs,
+//      r=0..4) with 8-fold D2h symmetry-reduced T1-exact PDBs (T1_CORNER8, T1_3SLICE_TWIST,
+//      T1_SLICEFULL_TWIST, ~24 MB total), exact FLIP_F/FLIP_B terminal shortcut at togo=2,
+//      3-PDB zero-replay filter, zero-string F4 rotation, and 9-PDB fwd+inv leaf pruning.
+//   3. Unified deterministic global work-budget priority scheduler across G1 and T1 stages.
 // Written from scratch for rubiks-cube-solver-01-run-20261206.
 // Reads /input/<id>/cube.txt (54-letter Kociemba facelet strings, faces U R F D L B),
 // writes /output/<id>/solution.txt (moves separated by blanks, half-turn metric).
@@ -130,6 +134,8 @@ const MOV_CO = MOVES.map((x) => x.co);
 const MOV_EP = MOVES.map((x) => x.ep);
 const MOV_EO = MOVES.map((x) => x.eo);
 const MOV_EP_SLICE = MOV_EP.map((ep) => Uint8Array.from(ep, (v) => (v >= 8 ? 1 : 0)));
+const MOD3_6 = new Uint8Array([0, 1, 2, 0, 1, 2]);
+const INV_CO = new Uint8Array([0, 2, 1]);
 
 // ------------------------------------------------------- facelet <-> cubie
 const CORNER_FACELET = [
@@ -209,7 +215,7 @@ function verifySolution(cube: Cubie, moves: number[]): boolean {
   return isSolvedCubie(cur);
 }
 
-// --------------------------------------------------- 3-axis 120-deg rotations
+// ----------------------------------------- 3-axis 120-deg & F4 90-deg rotations
 const FACE_BASIS = [
   [[0, 1, 0], [1, 0, 0], [0, 0, 1]],
   [[1, 0, 0], [0, 0, -1], [0, -1, 0]],
@@ -278,13 +284,116 @@ const AXIS_MOVE_BACK = [
   AXIS2.moveBack,
 ];
 
+const T1_MOVES = [0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 12, 13, 14, 16];
+const NON_T1_MOVES = new Uint8Array([6, 8, 15, 17]);
+
+function buildRotF4Fast(): {
+  t1MoveMap: Uint8Array;
+  cSlotInv: Uint8Array;
+  cCoTable: Uint8Array;
+  eSlotMap: Uint8Array;
+  eSlotInv: Uint8Array;
+} {
+  const rotVec = (v: number[]): number[] => [v[1], -v[0], v[2]];
+  const posKey = (n: number[], p: number[]): string => `${n[0]},${n[1]},${n[2]}|${p[0]},${p[1]},${p[2]}`;
+  const keyToIdx = new Map<string, number>();
+  const idxInfo: [number[], number[]][] = [];
+  for (let f = 0; f < 6; f++) {
+    const [n, ri, dn] = FACE_BASIS[f];
+    for (let r = 0; r < 3; r++) {
+      for (let c = 0; c < 3; c++) {
+        const dr = r - 1;
+        const dc = c - 1;
+        const p = [
+          n[0] * 2 + ri[0] * dc + dn[0] * dr,
+          n[1] * 2 + ri[1] * dc + dn[1] * dr,
+          n[2] * 2 + ri[2] * dc + dn[2] * dr,
+        ];
+        keyToIdx.set(posKey(n, p), f * 9 + r * 3 + c);
+        idxInfo.push([n, p]);
+      }
+    }
+  }
+  const faceMap = new Int8Array(6);
+  const colorMap = new Array<string>(6);
+  for (let f = 0; f < 6; f++) {
+    const rn = rotVec(FACE_BASIS[f][0]);
+    for (let f2 = 0; f2 < 6; f2++) {
+      if (FACE_BASIS[f2][0][0] === rn[0] && FACE_BASIS[f2][0][1] === rn[1] && FACE_BASIS[f2][0][2] === rn[2]) {
+        faceMap[f] = f2;
+        colorMap[f] = FACES[f2];
+        break;
+      }
+    }
+  }
+  const perm = new Int8Array(54);
+  for (let i = 0; i < 54; i++) {
+    const [n, p] = idxInfo[i];
+    perm[i] = keyToIdx.get(posKey(rotVec(n), rotVec(p)))!;
+  }
+  const invPerm = new Int8Array(54);
+  for (let i = 0; i < 54; i++) invPerm[perm[i]] = i;
+  const rotFacelets = (s: string): string => {
+    const out = new Array<string>(54);
+    for (let i = 0; i < 54; i++) out[i] = colorMap[FACES.indexOf(s[invPerm[i]])];
+    return out.join('');
+  };
+  const t1MoveMap = new Uint8Array(14);
+  for (let ti = 0; ti < 14; ti++) {
+    const m = T1_MOVES[ti];
+    t1MoveMap[ti] = T1_MOVES.indexOf(faceMap[(m / 3) | 0] * 3 + (m % 3));
+  }
+  const cSlotMap = new Uint8Array(8);
+  const cSlotInv = new Uint8Array(8);
+  const cCoTable = new Uint8Array(8 * 8 * 3);
+  const eSlotMap = new Uint8Array(12);
+  const eSlotInv = new Uint8Array(12);
+  for (let i = 0; i < 8; i++) {
+    const a0 = perm[CORNER_FACELET[i][0]];
+    for (let k = 0; k < 8; k++) if (CORNER_FACELET[k].includes(a0)) { cSlotMap[i] = k; cSlotInv[k] = i; break; }
+  }
+  for (let i = 0; i < 12; i++) {
+    const a0 = perm[EDGE_FACELET[i][0]];
+    for (let k = 0; k < 12; k++) if (EDGE_FACELET[k].includes(a0)) { eSlotMap[i] = k; eSlotInv[k] = i; break; }
+  }
+  const baseSolved = 'UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB';
+  for (let i = 0; i < 8; i++) {
+    const i2 = cSlotMap[i];
+    for (let p = 0; p < 8; p++) {
+      for (let o = 0; o < 3; o++) {
+        const arr = baseSolved.split('');
+        const col = CORNER_COLOR[p];
+        for (let k = 0; k < 3; k++) arr[CORNER_FACELET[i][(o + k) % 3]] = col[k];
+        const rs = rotFacelets(arr.join(''));
+        let ori = 0;
+        while (ori < 3 && rs[CORNER_FACELET[i2][ori]] !== 'U' && rs[CORNER_FACELET[i2][ori]] !== 'D') ori++;
+        cCoTable[(i2 * 8 + p) * 3 + o] = ori;
+      }
+    }
+  }
+  return { t1MoveMap, cSlotInv, cCoTable, eSlotMap, eSlotInv };
+}
+
+const F4 = buildRotF4Fast();
+const F4_CSINV = F4.cSlotInv;
+const F4_CCO = F4.cCoTable;
+const F4_ESM = F4.eSlotMap;
+const F4_ESI = F4.eSlotInv;
+const T1_F4 = F4.t1MoveMap;
+
 // ---------------------------------------------------------------- coordinates
 const FACT = [1, 1, 2, 6, 24, 120, 720, 5040, 40320];
 const CNK: Int32Array[] = [];
+const CNK8: Int32Array[] = [];
 for (let n = 0; n <= 12; n++) {
   CNK.push(new Int32Array(5));
   CNK[n][0] = 1;
   for (let k = 1; k <= Math.min(n, 4); k++) CNK[n][k] = CNK[n - 1][k - 1] + CNK[n - 1][k];
+}
+for (let n = 0; n <= 8; n++) {
+  CNK8.push(new Int32Array(5));
+  CNK8[n][0] = 1;
+  for (let k = 1; k <= Math.min(n, 4); k++) CNK8[n][k] = CNK8[n - 1][k - 1] + CNK8[n - 1][k];
 }
 const SLICE_COMB_SOLVED = 494;
 const MASK_TO_INVSC = new Uint16Array(4096);
@@ -294,7 +403,10 @@ for (let mask = 0; mask < 4096; mask++) {
   for (let i = 0; i < 12; i++) if (mask & (1 << i)) { k++; if (k <= 4) comb += CNK[i][k]; }
   if (k === 4) MASK_TO_INVSC[mask] = 494 - comb;
 }
-const MOD3_6 = new Uint8Array([0, 1, 2, 0, 1, 2]);
+const POPCNT = new Uint8Array(256);
+for (let i = 1; i < 256; i++) POPCNT[i] = POPCNT[i >> 1] + (i & 1);
+const MASK_LT = new Uint8Array([0, 1, 3, 7, 15, 31, 63, 127]);
+const IS_M_EDGE = new Uint8Array([0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0]);
 
 function twistOf(co: Int8Array): number {
   return co[0] + co[1] * 3 + co[2] * 9 + co[3] * 27 + co[4] * 81 + co[5] * 243 + co[6] * 729;
@@ -303,6 +415,16 @@ function twistToCo(t: number, co: Int8Array): void {
   let s = 0;
   for (let i = 0; i < 7; i++) { co[i] = t % 3; s += co[i]; t = (t / 3) | 0; }
   co[7] = (3 - (s % 3)) % 3;
+}
+function twistF4Of(cp: Int8Array, co: Int8Array): number {
+  let tw = 0;
+  let p3 = 1;
+  for (let i2 = 0; i2 < 7; i2++) {
+    const i = F4_CSINV[i2];
+    tw += F4_CCO[(i2 * 8 + cp[i]) * 3 + co[i]] * p3;
+    p3 *= 3;
+  }
+  return tw;
 }
 function flipOf(eo: Int8Array): number {
   return (
@@ -371,13 +493,52 @@ function sliceFullToEp(s: number, ep: Int8Array): void {
   let u = 0;
   for (let i = 0; i < 12; i++) if (ep[i] < 0) ep[i] = u++;
 }
-function cornerPermOf(cp: Int8Array): number {
-  let p = 0;
-  for (let i = 0; i < 7; i++) {
-    let c = 0; const ci = cp[i];
-    for (let j = i + 1; j < 8; j++) if (cp[j] < ci) c++;
-    p += c * FACT[7 - i];
+function threeSliceOf(ep: Int8Array): number {
+  let ke = 0; let ce = 0; let km = 0; let cm = 0; let nonE = 0;
+  for (let i = 0; i < 12; i++) {
+    const v = ep[i];
+    if (v >= 8) { ke++; ce += CNK[i][ke]; }
+    else { if (IS_M_EDGE[v]) { km++; cm += CNK8[nonE][km]; } nonE++; }
   }
+  return ce * 70 + cm;
+}
+function threeSliceToEp(code: number, ep: Int8Array): void {
+  let ce = (code / 70) | 0;
+  let cm = code - ce * 70;
+  ep.fill(-1);
+  let eVal = 11;
+  for (let k = 4; k >= 1; k--) {
+    let p = k - 1;
+    while (CNK[p + 1][k] <= ce) p++;
+    ep[p] = eVal--;
+    ce -= CNK[p][k];
+  }
+  const nonESlots: number[] = [];
+  for (let i = 0; i < 12; i++) if (ep[i] < 0) nonESlots.push(i);
+  const mVals = [1, 3, 5, 7];
+  const sVals = [0, 2, 4, 6];
+  let mIdx = 3;
+  let sIdx = 0;
+  const isM = new Uint8Array(8);
+  for (let k = 4; k >= 1; k--) {
+    let p = k - 1;
+    while (CNK8[p + 1][k] <= cm) p++;
+    isM[p] = 1;
+    cm -= CNK8[p][k];
+  }
+  for (let j = 0; j < 8; j++) ep[nonESlots[j]] = isM[j] ? mVals[mIdx--] : sVals[sIdx++];
+}
+const THREE_SLICE_SOLVED = threeSliceOf(SOLVED.ep);
+
+function cornerPermOf(cp: Int8Array): number {
+  let av = 0xff;
+  let p = POPCNT[av & MASK_LT[cp[0]]] * 5040; av ^= 1 << cp[0];
+  p += POPCNT[av & MASK_LT[cp[1]]] * 720; av ^= 1 << cp[1];
+  p += POPCNT[av & MASK_LT[cp[2]]] * 120; av ^= 1 << cp[2];
+  p += POPCNT[av & MASK_LT[cp[3]]] * 24; av ^= 1 << cp[3];
+  p += POPCNT[av & MASK_LT[cp[4]]] * 6; av ^= 1 << cp[4];
+  p += POPCNT[av & MASK_LT[cp[5]]] * 2; av ^= 1 << cp[5];
+  p += POPCNT[av & MASK_LT[cp[6]]];
   return p;
 }
 function cornerPermToCp(p: number, cp: Int8Array): void {
@@ -391,12 +552,14 @@ function cornerPermToCp(p: number, cp: Int8Array): void {
   }
 }
 function edgePermUDOf(ep: Int8Array): number {
-  let p = 0;
-  for (let i = 0; i < 7; i++) {
-    let c = 0; const ei = ep[i];
-    for (let j = i + 1; j < 8; j++) if (ep[j] < ei) c++;
-    p += c * FACT[7 - i];
-  }
+  let av = 0xff;
+  let p = POPCNT[av & MASK_LT[ep[0]]] * 5040; av ^= 1 << ep[0];
+  p += POPCNT[av & MASK_LT[ep[1]]] * 720; av ^= 1 << ep[1];
+  p += POPCNT[av & MASK_LT[ep[2]]] * 120; av ^= 1 << ep[2];
+  p += POPCNT[av & MASK_LT[ep[3]]] * 24; av ^= 1 << ep[3];
+  p += POPCNT[av & MASK_LT[ep[4]]] * 6; av ^= 1 << ep[4];
+  p += POPCNT[av & MASK_LT[ep[5]]] * 2; av ^= 1 << ep[5];
+  p += POPCNT[av & MASK_LT[ep[6]]];
   return p;
 }
 function edgePermUDToEp(p: number, ep: Int8Array): void {
@@ -429,7 +592,7 @@ function slicePermToEp(p: number, ep: Int8Array): void {
   ep[11] = av[0] + 8;
 }
 
-// -------------------------------------------------- D4h symmetry & tables
+// -------------------------------------------------- move restrictions & tables
 const G1_MOVES = [0, 1, 2, 9, 10, 11, 4, 7, 13, 16];
 const IN_G1 = new Uint8Array(18);
 for (const m of G1_MOVES) IN_G1[m] = 1;
@@ -438,16 +601,25 @@ const MOVE_FACE = new Uint8Array(18);
 for (let m = 0; m < 18; m++) MOVE_FACE[m] = (m / 3) | 0;
 
 const NEXT1: Uint8Array[] = [];
+const NEXT_NON_G1: Uint8Array[] = [];
 const NEXT2: Uint8Array[] = [];
 const PREV1: Uint8Array[] = [];
 const PREV_NON_G1: Uint8Array[] = [];
+const PREV_NON_T1: Uint8Array[] = [];
+const NEXT_T1: Uint8Array[] = [];
 for (let last = 0; last <= 6; last++) {
   const n1: number[] = [];
+  const nng: number[] = [];
   for (let f = 0; f < 6; f++) {
     if (last !== 6 && (f === last || f === last - 3)) continue;
-    for (let p = 0; p < 3; p++) n1.push(f * 3 + p);
+    for (let p = 0; p < 3; p++) {
+      const m = f * 3 + p;
+      n1.push(m);
+      if (!IN_G1[m]) nng.push(m);
+    }
   }
   NEXT1.push(new Uint8Array(n1));
+  NEXT_NON_G1.push(new Uint8Array(nng));
 
   const n2: number[] = [];
   for (let g = 0; g < 10; g++) {
@@ -472,12 +644,31 @@ for (let last = 0; last <= 6; last++) {
     pn.push(m);
   }
   PREV_NON_G1.push(new Uint8Array(pn));
+
+  const pnt: number[] = [];
+  for (let i = 0; i < NON_T1_MOVES.length; i++) {
+    const m = NON_T1_MOVES[i];
+    const f = MOVE_FACE[m];
+    if (last !== 6 && (f === last || f === last + 3)) continue;
+    pnt.push(m);
+  }
+  PREV_NON_T1.push(new Uint8Array(pnt));
+
+  const nt1: number[] = [];
+  for (let ti = 0; ti < 14; ti++) {
+    const f = MOVE_FACE[T1_MOVES[ti]];
+    if (last !== 6 && (f === last || f === last - 3)) continue;
+    nt1.push(ti);
+  }
+  NEXT_T1.push(new Uint8Array(nt1));
 }
 
+// Shared + G1 tables
 let SYM_MULT: Uint8Array;
 let MOVE_CONJ: Uint8Array;
 let TWM: Uint16Array;
 let TWIST_CONJ: Uint16Array;
+let FLM: Uint16Array;
 let FS_RAW_TO_SYM: Int32Array;
 let FSM: Int32Array;
 let CPM18: Uint16Array;
@@ -495,7 +686,27 @@ let FST_LE8: Uint32Array;
 let FST_LE9: Uint32Array;
 const NEXT_H = new Uint8Array(64);
 
-function buildTables(): void {
+// T1 tables (~25 MB persistent)
+let S8_MULT: Uint8Array;
+let S8_MCONJ: Uint8Array;
+let TWM14: Uint16Array;
+let TW_CONJ8: Uint16Array;
+let FLIP_F = 0;
+let FLIP_B = 0;
+let FLIP_PRUN_NT1: Uint8Array;
+let TSM18: Uint16Array;
+let TS_F4: Uint16Array;
+let T1_C8_R2S: Int32Array;
+let T1_C8_M: Int32Array;
+let T1_C8_D: Uint8Array;
+let T1_3ST_R2S: Int32Array;
+let T1_3ST_M: Int32Array;
+let T1_3ST_D: Uint8Array;
+let T1_SFT_R2S: Int32Array;
+let T1_SFT_M: Int32Array;
+let T1_SFT_D: Uint8Array;
+
+function buildG1Tables(): void {
   const S_F2: Cubie = {
     cp: new Int8Array([5, 4, 7, 6, 1, 0, 3, 2]),
     co: new Int8Array(8),
@@ -565,7 +776,7 @@ function buildTables(): void {
   }
 
   const N_RAW_FS = 2048 * 495;
-  const FLM = new Uint16Array(2048 * 18);
+  FLM = new Uint16Array(2048 * 18);
   const SCM = new Uint16Array(495 * 18);
   const SC_CONJ = new Uint16Array(495 * 16);
   const SC_FLIP_MASK = new Uint16Array(495 * 16);
@@ -799,7 +1010,7 @@ function buildTables(): void {
     bfsP2(EPM2, ESLICE);
   }
 
-  // FlipSliceTwist exact 0..9 (capped at 10) -> 2-bit mod-3 (35.2 MB) + 1-bit LE7/LE8/LE9 (17.6 MB each).
+  // FlipSliceTwist exact 0..9 (capped at 10) -> 2-bit mod-3 + 1-bit LE7/LE8/LE9
   const N_FST = nFS * 2187;
   const FST = new Uint8Array(N_FST).fill(10);
   FST[0] = 0;
@@ -895,8 +1106,246 @@ function buildTables(): void {
   }
 }
 
-// ------------------------------------------------------------------- search
-// Exact capped Phase-1 distance from FST_LE7/8/9 + FST2 (O(1) for d>=8, tiny descent for d<=7).
+function buildT1Tables(): void {
+  // D2h (order 8) symmetry preserving T1(FB) = <U,D,R,L,F2,B2>
+  const S_F2: Cubie = {
+    cp: new Int8Array([5, 4, 7, 6, 1, 0, 3, 2]),
+    co: new Int8Array(8),
+    ep: new Int8Array([6, 5, 4, 7, 2, 1, 0, 3, 9, 8, 11, 10]),
+    eo: new Int8Array(12),
+  };
+  const S_U4: Cubie = {
+    cp: new Int8Array([3, 0, 1, 2, 7, 4, 5, 6]),
+    co: new Int8Array(8),
+    ep: new Int8Array([3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10]),
+    eo: new Int8Array([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1]),
+  };
+  const S_U2 = mulCubie(S_U4, S_U4);
+  const S_LR2: Cubie = {
+    cp: new Int8Array([1, 0, 3, 2, 5, 4, 7, 6]),
+    co: new Int8Array([3, 3, 3, 3, 3, 3, 3, 3]),
+    ep: new Int8Array([2, 1, 0, 3, 6, 5, 4, 7, 9, 8, 11, 10]),
+    eo: new Int8Array(12),
+  };
+
+  const SYM8: Cubie[] = [];
+  let cf = SOLVED;
+  for (let f2 = 0; f2 < 2; f2++) {
+    let cu = cf;
+    for (let u2 = 0; u2 < 2; u2++) {
+      let cl = cu;
+      for (let lr2 = 0; lr2 < 2; lr2++) { SYM8.push(cl); cl = mulCubie(cl, S_LR2); }
+      cu = mulCubie(cu, S_U2);
+    }
+    cf = mulCubie(cf, S_F2);
+  }
+  const S8_INV = new Uint8Array(8);
+  S8_MULT = new Uint8Array(64);
+  S8_MCONJ = new Uint8Array(8 * 14);
+  for (let i = 0; i < 8; i++) {
+    const inv = invCubie(SYM8[i]);
+    for (let j = 0; j < 8; j++) if (cubieEq(inv, SYM8[j])) { S8_INV[i] = j; break; }
+    for (let j = 0; j < 8; j++) {
+      const prod = mulCubie(SYM8[i], SYM8[j]);
+      for (let t = 0; t < 8; t++) if (cubieEq(prod, SYM8[t])) { S8_MULT[i * 8 + j] = t; break; }
+    }
+  }
+  for (let s = 0; s < 8; s++) {
+    const si = SYM8[S8_INV[s]];
+    for (let ti = 0; ti < 14; ti++) {
+      const cj = mulCubie(mulCubie(SYM8[s], MOVES[T1_MOVES[ti]]), si);
+      for (let tj = 0; tj < 14; tj++) if (cubieEq(cj, MOVES[T1_MOVES[tj]])) { S8_MCONJ[s * 14 + ti] = tj; break; }
+    }
+  }
+
+  TWM14 = new Uint16Array(2187 * 14);
+  TW_CONJ8 = new Uint16Array(2187 * 8);
+  {
+    const co = new Int8Array(8);
+    const c: Cubie = { cp: SOLVED.cp, co, ep: SOLVED.ep, eo: SOLVED.eo };
+    for (let t = 0; t < 2187; t++) {
+      twistToCo(t, co);
+      for (let ti = 0; ti < 14; ti++) TWM14[t * 14 + ti] = TWM[t * 18 + T1_MOVES[ti]];
+      for (let s = 0; s < 8; s++) TW_CONJ8[t * 8 + s] = twistOf(mulCubie(mulCubie(SYM8[s], c), SYM8[S8_INV[s]]).co);
+    }
+  }
+  const TW_MC14 = new Uint16Array(14 * 8 * 2187);
+  for (let ti = 0; ti < 14; ti++) {
+    for (let ds = 0; ds < 8; ds++) {
+      const b = (ti * 8 + ds) * 2187;
+      for (let tw = 0; tw < 2187; tw++) TW_MC14[b + tw] = TW_CONJ8[TWM14[tw * 14 + ti] * 8 + ds];
+    }
+  }
+
+  // Exact flip pruning for non-T1 terminal move
+  FLIP_F = FLM[6];
+  FLIP_B = FLM[15];
+  FLIP_PRUN_NT1 = new Uint8Array(2048).fill(255);
+  {
+    FLIP_PRUN_NT1[0] = 0;
+    const q = new Int32Array(2048);
+    let qh = 0;
+    let qt = 1;
+    while (qh < qt) {
+      const u = q[qh++];
+      const d = FLIP_PRUN_NT1[u] + 1;
+      for (let m = 0; m < 18; m++) {
+        const v = FLM[u * 18 + m];
+        if (FLIP_PRUN_NT1[v] === 255) { FLIP_PRUN_NT1[v] = d; q[qt++] = v; }
+      }
+    }
+    FLIP_PRUN_NT1[0] = 3; // cannot return from 0 to 0 in 1 or 2 canonical moves ending in non-T1
+  }
+
+  // ThreeSlice 18-move table + exact O(1) F4 map
+  TSM18 = new Uint16Array(34650 * 18);
+  TS_F4 = new Uint16Array(34650);
+  {
+    const ep = new Int8Array(12);
+    const t12 = new Int8Array(12);
+    for (let ts = 0; ts < 34650; ts++) {
+      threeSliceToEp(ts, ep);
+      const b = ts * 18;
+      for (let m = 0; m < 18; m++) {
+        const me = MOV_EP[m];
+        for (let i = 0; i < 12; i++) t12[i] = ep[me[i]];
+        TSM18[b + m] = threeSliceOf(t12);
+      }
+      for (let i2 = 0; i2 < 12; i2++) t12[i2] = F4_ESM[ep[F4_ESI[i2]]];
+      TS_F4[ts] = threeSliceOf(t12);
+    }
+  }
+
+  function buildT1PDB(
+    nRaw: number,
+    solvedRaw: number,
+    toArr: (r: number, a: Int8Array) => void,
+    fromArr: (a: Int8Array) => number,
+    isCorner: boolean,
+  ): { rawToSym: Int32Array; symMove: Int32Array; dist: Uint8Array } {
+    const rawToSym = new Int32Array(nRaw).fill(-1);
+    const symToRaw = new Int32Array(nRaw);
+    const selfSym = new Uint8Array(nRaw);
+    let nCls = 0;
+    const len = isCorner ? 8 : 12;
+    const arr = new Int8Array(len);
+    const tmp = new Int8Array(len);
+    const symArr = SYM8.map((x) => (isCorner ? x.cp : x.ep));
+    const symInvArr = Array.from({ length: 8 }, (_, s) => (isCorner ? SYM8[S8_INV[s]].cp : SYM8[S8_INV[s]].ep));
+    const movArr = T1_MOVES.map((m) => (isCorner ? MOV_CP[m] : MOV_EP[m]));
+
+    const processRaw = (r: number): void => {
+      if (rawToSym[r] !== -1) return;
+      toArr(r, arr);
+      const cls = nCls++;
+      symToRaw[cls] = r;
+      let sm = 0;
+      for (let s = 0; s < 8; s++) {
+        const ss = symArr[s];
+        const si = symInvArr[s];
+        for (let i = 0; i < len; i++) tmp[i] = ss[arr[si[i]]];
+        const r2 = fromArr(tmp);
+        if (r2 === r) sm |= 1 << s;
+        if (rawToSym[r2] === -1) rawToSym[r2] = (cls << 3) | S8_INV[s];
+      }
+      selfSym[cls] = sm;
+    };
+    processRaw(solvedRaw);
+    for (let r = 0; r < nRaw; r++) if (r !== solvedRaw) processRaw(r);
+
+    const symMove = new Int32Array(nCls * 14);
+    for (let cls = 0; cls < nCls; cls++) {
+      toArr(symToRaw[cls], arr);
+      const cb = cls * 14;
+      for (let ti = 0; ti < 14; ti++) {
+        const ma = movArr[ti];
+        for (let i = 0; i < len; i++) tmp[i] = arr[ma[i]];
+        symMove[cb + ti] = rawToSym[fromArr(tmp)];
+      }
+    }
+
+    const N = nCls * 2187;
+    const dist = new Uint8Array(N).fill(12);
+    dist[0] = 0;
+    const todo = new Int16Array(2187);
+    let reached = 1;
+    // Exact distances 0..11 (capped at 12; T1 never searches k >= 12)
+    for (let d = 0; d <= 10 && reached < N; d++) {
+      const nextD = d + 1;
+      let added = 0;
+      if (reached < N * 0.45) {
+        for (let cls = 0; cls < nCls; cls++) {
+          const rb = cls * 2187;
+          let nt = 0;
+          for (let tw = 0; tw < 2187; tw++) if (dist[rb + tw] === d) todo[nt++] = tw;
+          if (!nt) continue;
+          const mb = cls * 14;
+          for (let ti = 0; ti < 14; ti++) {
+            const pk = symMove[mb + ti];
+            const ncls = pk >>> 3;
+            const nb = ncls * 2187;
+            const twOff = (ti * 8 + (pk & 7)) * 2187;
+            const sm = selfSym[ncls];
+            if (sm === 1) {
+              for (let i = 0; i < nt; i++) {
+                const idx = nb + TW_MC14[twOff + todo[i]];
+                if (dist[idx] === 12) { dist[idx] = nextD; added++; }
+              }
+            } else {
+              for (let i = 0; i < nt; i++) {
+                const ntw = TW_MC14[twOff + todo[i]];
+                if (dist[nb + ntw] === 12) {
+                  dist[nb + ntw] = nextD;
+                  added++;
+                  for (let ss = 1; ss < 8; ss++) {
+                    if (sm & (1 << ss)) {
+                      const idx2 = nb + TW_CONJ8[ntw * 8 + ss];
+                      if (dist[idx2] === 12) { dist[idx2] = nextD; added++; }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else {
+        for (let cls = 0; cls < nCls; cls++) {
+          const rb = cls * 2187;
+          let nt = 0;
+          for (let tw = 0; tw < 2187; tw++) if (dist[rb + tw] === 12) todo[nt++] = tw;
+          if (!nt) continue;
+          const mb = cls * 14;
+          for (let ti = 0; ti < 14 && nt > 0; ti++) {
+            const pk = symMove[mb + ti];
+            const nb = (pk >>> 3) * 2187;
+            const twOff = (ti * 8 + (pk & 7)) * 2187;
+            for (let i = 0; i < nt; i++) {
+              const tw = todo[i];
+              if (dist[nb + TW_MC14[twOff + tw]] === d) {
+                dist[rb + tw] = nextD;
+                added++;
+                todo[i] = todo[--nt];
+                i--;
+              }
+            }
+          }
+        }
+      }
+      reached += added;
+      if (added === 0) break;
+    }
+    return { rawToSym, symMove, dist };
+  }
+
+  const pC8 = buildT1PDB(40320, 0, cornerPermToCp, cornerPermOf, true);
+  T1_C8_R2S = pC8.rawToSym; T1_C8_M = pC8.symMove; T1_C8_D = pC8.dist;
+  const p3ST = buildT1PDB(34650, THREE_SLICE_SOLVED, threeSliceToEp, threeSliceOf, false);
+  T1_3ST_R2S = p3ST.rawToSym; T1_3ST_M = p3ST.symMove; T1_3ST_D = p3ST.dist;
+  const pSFT = buildT1PDB(11880, 494 * 24, sliceFullToEp, sliceFullOf, false);
+  T1_SFT_R2S = pSFT.rawToSym; T1_SFT_M = pSFT.symMove; T1_SFT_D = pSFT.dist;
+}
+
+// ----------------------------------------------------------------- G1 search
 function exactRootH(fs: number, s: number, tw: number): number {
   let cFs = fs;
   let cS = s;
@@ -939,9 +1388,13 @@ const rEo = Array.from({ length: 7 }, () => new Int8Array(12));
 const rMoves = new Uint8Array(7);
 
 const CORNER_THRESH = 7;
-// Unified work-unit calibration: 1 DFS node = 6 units (~800 ns), 1 R-leaf = 1 unit (~135 ns).
-// 7.5M work units ~ 1.0 second on a single core.
+// Unified work-unit calibration (~7.2M work units ~ 1.0 s on a single core):
+//   G1: 1 DFS node = 6 units (~800 ns), 1 R-leaf = 1 unit (~135 ns)
+//   T1: 1 leaf = 3 units (~400 ns), 1 cubie replay/9-PDB = 12 units (~1.65 us), 1 t1IDA node = 8 units (~1.1 us)
 const DFS_UNIT = 6;
+const T1_LEAF_UNIT = 3;
+const T1_REPLAY_UNIT = 12;
+const T1_NODE_UNIT = 8;
 
 function phase2DFS(depth: number, togo: number, c: number, e: number, sp: number, last: number): boolean {
   if (togo === 0) return c === 0 && e === 0 && sp === 0;
@@ -987,13 +1440,15 @@ function searchFixedD1(
     const maxD2 = curMaxTotal - 1 - d1;
     const hc = CSLICE[c * 24 + sp];
     if (hc > maxD2) return;
-    _tmpEp.set(cEp);
+    let aEp = _tmpEp;
+    let bEp = _tmpEp2;
+    aEp.set(cEp);
     for (let i = 0; i < d1; i++) {
       const me = MOV_EP[_path[i]];
-      for (let j = 0; j < 12; j++) _tmpEp2[j] = _tmpEp[me[j]];
-      _tmpEp.set(_tmpEp2);
+      for (let j = 0; j < 12; j++) bEp[j] = aEp[me[j]];
+      const t = aEp; aEp = bEp; bEp = t;
     }
-    const e = edgePermUDOf(_tmpEp);
+    const e = edgePermUDOf(aEp);
     const he = ESLICE[e * 24 + sp];
     const d2min = hc > he ? hc : he;
     if (d2min > maxD2) return;
@@ -1025,20 +1480,32 @@ function searchFixedD1(
   ): void {
     nodes++;
     if (nodes > nodeCap) { aborted = true; return; }
-    const next = NEXT1[last];
-    const nrem = togo - 1;
-    const totRem = curMaxTotal - 1 - (depth + 1);
-    const checkCorner = totRem <= CORNER_THRESH;
     const fb = fs * 18;
     const tb = tw * 18;
     const ms = s * 18;
     const cpb = cp * 18;
     const slb = sl * 18;
+    if (togo === 1) {
+      // Exact terminal fast path: only non-G1 moves reaching (tw=0, fs=0) enter G1 — zero FST2 lookups!
+      const nextNG = NEXT_NON_G1[last];
+      for (let i = 0; i < nextNG.length; i++) {
+        const m = nextNG[i];
+        if (TWM[tb + m] !== 0) continue;
+        if ((FSM[fb + MOVE_CONJ[ms + m]] >>> 4) !== 0) continue;
+        _path[depth] = m;
+        checkLeaf(CPM18[cpb + m], SLM18[slb + m]);
+        if (d1 >= curMaxTotal) return;
+      }
+      return;
+    }
+    const next = NEXT1[last];
+    const nrem = togo - 1;
+    const totRem = curMaxTotal - 1 - (depth + 1);
+    const checkCorner = totRem <= CORNER_THRESH;
     const hsh = h << 2;
 
     for (let i = 0; i < next.length; i++) {
       const m = next[i];
-      if (nrem === 0 && IN_G1[m]) continue;
       const p = FSM[fb + MOVE_CONJ[ms + m]];
       const nfs = p >>> 4;
       const ns = SYM_MULT[((p & 15) << 4) | s];
@@ -1054,11 +1521,6 @@ function searchFixedD1(
       }
       const nsl = SLM18[slb + m];
       _path[depth] = m;
-      if (nrem === 0) {
-        checkLeaf(ncp, nsl);
-        if (d1 >= curMaxTotal) return;
-        continue;
-      }
       dfs(depth + 1, nrem, nfs, ns, ntw, nh, ncp, nsl, MOVE_FACE[m]);
       if (aborted || d1 >= curMaxTotal) return;
     }
@@ -1070,7 +1532,7 @@ function searchFixedD1(
 
 type DirCube = { isInv: boolean; ax: number; cube: Cubie };
 
-function runStage(
+function runG1Stage(
   dir: DirCube,
   rLen: number,
   minD1: number,
@@ -1192,24 +1654,407 @@ function runStage(
   return work;
 }
 
-// --------------------------------------------------- two-pass batch solver
-const STAGES_S12: [number, number, number][] = [
+// ----------------------------------------------------------------- T1 search
+const _t1Path = new Uint8Array(24);
+const _p1Mvs = new Uint8Array(12);
+const _t1CpA = new Int8Array(8);
+const _t1CpB = new Int8Array(8);
+const _t1CoA = new Int8Array(8);
+const _t1CoB = new Int8Array(8);
+const _t1EpA = new Int8Array(12);
+const _t1EpB = new Int8Array(12);
+const _t1ChkCpA = new Int8Array(8);
+const _t1ChkCpB = new Int8Array(8);
+const _t1ChkCoA = new Int8Array(8);
+const _t1ChkCoB = new Int8Array(8);
+const _t1ChkEpA = new Int8Array(12);
+const _t1ChkEpB = new Int8Array(12);
+const _f4Ep = new Int8Array(12);
+const _icp = new Int8Array(8);
+const _ico = new Int8Array(8);
+const _iep = new Int8Array(12);
+
+function t1IDAFast(
+  baseCp: Int8Array,
+  baseCo: Int8Array,
+  baseEp: Int8Array,
+  d1: number,
+  tw0: number,
+  c0: number,
+  cs0: number,
+  hC: number,
+  s30: number,
+  s3s0: number,
+  h3: number,
+  se0: number,
+  ses0: number,
+  hSE: number,
+  tsRaw: number,
+  maxK: number,
+  lastFace: number,
+  nodeCap: number,
+): { sol: number[] | null; nodes: number } {
+  // 1) Replay CORNERS only via ping-pong (zero .set() inside loop!) and check T1_3ST(F4)
+  let cCp = _t1CpA; let nCp = _t1CpB;
+  let cCo = _t1CoA; let nCo = _t1CoB;
+  cCp.set(baseCp); cCo.set(baseCo);
+  for (let k = 0; k < d1; k++) {
+    const mk = _p1Mvs[k];
+    const mcp = MOV_CP[mk];
+    const mco = MOV_CO[mk];
+    for (let j = 0; j < 8; j++) { const ci = mcp[j]; nCp[j] = cCp[ci]; nCo[j] = MOD3_6[cCo[ci] + mco[j]]; }
+    const tc = cCp; cCp = nCp; nCp = tc;
+    const to = cCo; cCo = nCo; nCo = to;
+  }
+  const twf0 = twistF4Of(cCp, cCo);
+  const p3f = T1_3ST_R2S[TS_F4[tsRaw]];
+  const s3f0 = p3f >>> 3;
+  const s3fs0 = p3f & 7;
+  const h3f = T1_3ST_D[s3f0 * 2187 + TW_CONJ8[(twf0 << 3) | s3fs0]];
+  if (h3f > maxK) return { sol: null, nodes: 0 };
+
+  // 2) Replay EDGES via ping-pong and check T1_SFT(M)
+  let cEp = _t1EpA; let nEp = _t1EpB;
+  cEp.set(baseEp);
+  for (let k = 0; k < d1; k++) {
+    const mep = MOV_EP[_p1Mvs[k]];
+    for (let j = 0; j < 12; j++) nEp[j] = cEp[mep[j]];
+    const te = cEp; cEp = nEp; nEp = te;
+  }
+  for (let i2 = 0; i2 < 12; i2++) _f4Ep[i2] = F4_ESM[cEp[F4_ESI[i2]]];
+  const pSM = T1_SFT_R2S[sliceFullOf(_f4Ep)];
+  const sm0 = pSM >>> 3;
+  const sms0 = pSM & 7;
+  const hSM = T1_SFT_D[sm0 * 2187 + TW_CONJ8[(twf0 << 3) | sms0]];
+  if (hSM > maxK) return { sol: null, nodes: 0 };
+
+  let h0 = hC > h3 ? hC : h3;
+  if (h3f > h0) h0 = h3f;
+  if (hSE > h0) h0 = hSE;
+  if (hSM > h0) h0 = hSM;
+
+  // 3) Inverse 4-PDB filter (skip for maxK >= 11 where P(inv <= 11) > 99.9%)
+  if (maxK <= 10) {
+    for (let i = 0; i < 8; i++) { const c = cCp[i]; _icp[c] = i; _ico[c] = INV_CO[cCo[i]]; }
+    for (let i = 0; i < 12; i++) _iep[cEp[i]] = i;
+    const twi = twistOf(_ico);
+    const its = threeSliceOf(_iep);
+    const pi3 = T1_3ST_R2S[its];
+    const hi3 = T1_3ST_D[(pi3 >>> 3) * 2187 + TW_CONJ8[(twi << 3) | (pi3 & 7)]];
+    if (hi3 > maxK) return { sol: null, nodes: 0 };
+    const twif = twistF4Of(_icp, _ico);
+    const pi3f = T1_3ST_R2S[TS_F4[its]];
+    const hi3f = T1_3ST_D[(pi3f >>> 3) * 2187 + TW_CONJ8[(twif << 3) | (pi3f & 7)]];
+    if (hi3f > maxK) return { sol: null, nodes: 0 };
+    const piSE = T1_SFT_R2S[sliceFullOf(_iep)];
+    const hiSE = T1_SFT_D[(piSE >>> 3) * 2187 + TW_CONJ8[(twi << 3) | (piSE & 7)]];
+    if (hiSE > maxK) return { sol: null, nodes: 0 };
+    for (let i2 = 0; i2 < 12; i2++) _f4Ep[i2] = F4_ESM[_iep[F4_ESI[i2]]];
+    const piSM = T1_SFT_R2S[sliceFullOf(_f4Ep)];
+    const hiSM = T1_SFT_D[(piSM >>> 3) * 2187 + TW_CONJ8[(twif << 3) | (piSM & 7)]];
+    if (hiSM > maxK) return { sol: null, nodes: 0 };
+    if (hi3 > h0) h0 = hi3;
+    if (hi3f > h0) h0 = hi3f;
+    if (hiSE > h0) h0 = hiSE;
+    if (hiSM > h0) h0 = hiSM;
+  }
+
+  const cM = T1_C8_M; const cD = T1_C8_D;
+  const t3M = T1_3ST_M; const t3D = T1_3ST_D;
+  const sfM = T1_SFT_M; const sfD = T1_SFT_D;
+  let nodes = 0;
+  let aborted = false;
+  let foundLen = -1;
+
+  function dfs(
+    depth: number,
+    rem: number,
+    tw: number,
+    twf: number,
+    c: number,
+    cs: number,
+    s3: number,
+    s3s: number,
+    s3f: number,
+    s3fs: number,
+    se: number,
+    ses: number,
+    sm: number,
+    sms: number,
+    last: number,
+  ): boolean {
+    nodes++;
+    if (nodes > nodeCap) { aborted = true; return false; }
+    if (rem === 0) {
+      let ac = _t1ChkCpA; let bc = _t1ChkCpB;
+      let ao = _t1ChkCoA; let bo = _t1ChkCoB;
+      let ae = _t1ChkEpA; let be = _t1ChkEpB;
+      ac.set(cCp); ao.set(cCo); ae.set(cEp);
+      for (let k = 0; k < depth; k++) {
+        const mk = _t1Path[k];
+        const mcp = MOV_CP[mk];
+        const mco = MOV_CO[mk];
+        const mep = MOV_EP[mk];
+        for (let j = 0; j < 8; j++) { const ci = mcp[j]; bc[j] = ac[ci]; bo[j] = MOD3_6[ao[ci] + mco[j]]; }
+        for (let j = 0; j < 12; j++) be[j] = ae[mep[j]];
+        const tc = ac; ac = bc; bc = tc;
+        const to = ao; ao = bo; bo = to;
+        const te = ae; ae = be; be = te;
+      }
+      for (let j = 0; j < 8; j++) if (ac[j] !== j || ao[j] !== 0) return false;
+      for (let j = 0; j < 12; j++) if (ae[j] !== j) return false;
+      foundLen = depth;
+      return true;
+    }
+    const next = NEXT_T1[last];
+    const tb = tw * 14; const tfb = twf * 14;
+    const cb = c * 14; const csb = cs * 14;
+    const b3 = s3 * 14; const s3b = s3s * 14;
+    const b3f = s3f * 14; const s3fb = s3fs * 14;
+    const bse = se * 14; const seb = ses * 14;
+    const bsm = sm * 14; const smb = sms * 14;
+    if (rem === 1) {
+      // Exact terminal fast path: solved state requires twist=0 and class 0 in all PDBs — zero large PDB lookups!
+      for (let i = 0; i < next.length; i++) {
+        const ti = next[i];
+        if (TWM14[tb + ti] !== 0) continue;
+        if ((cM[cb + S8_MCONJ[csb + ti]] >>> 3) !== 0) continue;
+        if ((t3M[b3 + S8_MCONJ[s3b + ti]] >>> 3) !== 0) continue;
+        const tif = T1_F4[ti];
+        if (TWM14[tfb + tif] !== 0) continue;
+        if ((t3M[b3f + S8_MCONJ[s3fb + tif]] >>> 3) !== 0) continue;
+        if ((sfM[bse + S8_MCONJ[seb + ti]] >>> 3) !== 0) continue;
+        if ((sfM[bsm + S8_MCONJ[smb + tif]] >>> 3) !== 0) continue;
+        const mv = T1_MOVES[ti];
+        _t1Path[depth] = mv;
+        if (dfs(depth + 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, MOVE_FACE[mv])) return true;
+        if (aborted) return false;
+      }
+      return false;
+    }
+    const nrem = rem - 1;
+    for (let i = 0; i < next.length; i++) {
+      const ti = next[i];
+      const ntw = TWM14[tb + ti];
+      const pcn = cM[cb + S8_MCONJ[csb + ti]];
+      const nc = pcn >>> 3;
+      const ncs = S8_MULT[((pcn & 7) << 3) | cs];
+      if (cD[nc * 2187 + TW_CONJ8[(ntw << 3) | ncs]] > nrem) continue;
+
+      const p3n = t3M[b3 + S8_MCONJ[s3b + ti]];
+      const ns3 = p3n >>> 3;
+      const ns3s = S8_MULT[((p3n & 7) << 3) | s3s];
+      if (t3D[ns3 * 2187 + TW_CONJ8[(ntw << 3) | ns3s]] > nrem) continue;
+
+      const tif = T1_F4[ti];
+      const ntwf = TWM14[tfb + tif];
+      const p3fn = t3M[b3f + S8_MCONJ[s3fb + tif]];
+      const ns3f = p3fn >>> 3;
+      const ns3fs = S8_MULT[((p3fn & 7) << 3) | s3fs];
+      if (t3D[ns3f * 2187 + TW_CONJ8[(ntwf << 3) | ns3fs]] > nrem) continue;
+
+      const psen = sfM[bse + S8_MCONJ[seb + ti]];
+      const nse = psen >>> 3;
+      const nses = S8_MULT[((psen & 7) << 3) | ses];
+      if (sfD[nse * 2187 + TW_CONJ8[(ntw << 3) | nses]] > nrem) continue;
+
+      const psmn = sfM[bsm + S8_MCONJ[smb + tif]];
+      const nsm = psmn >>> 3;
+      const nsms = S8_MULT[((psmn & 7) << 3) | sms];
+      if (sfD[nsm * 2187 + TW_CONJ8[(ntwf << 3) | nsms]] > nrem) continue;
+
+      const mv = T1_MOVES[ti];
+      _t1Path[depth] = mv;
+      if (dfs(depth + 1, nrem, ntw, ntwf, nc, ncs, ns3, ns3s, ns3f, ns3fs, nse, nses, nsm, nsms, MOVE_FACE[mv])) {
+        return true;
+      }
+      if (aborted) return false;
+    }
+    return false;
+  }
+
+  for (let k = h0; k <= maxK; k++) {
+    if (dfs(0, k, tw0, twf0, c0, cs0, s30, s3s0, s3f0, s3fs0, se0, ses0, sm0, sms0, lastFace)) {
+      return { sol: Array.from(_t1Path.slice(0, foundLen)), nodes };
+    }
+    if (aborted) break;
+  }
+  return { sol: null, nodes };
+}
+
+function runT1Stage(
+  dir: DirCube,
+  rLen: number,
+  d1: number,
+  capK: number,
+  leafNodeCap: number,
+  getBestLen: () => number,
+  onFound: (sol: number[], suffix: number[], dir: DirCube) => void,
+  workBudget: number,
+): number {
+  let work = 0;
+  rCp[0].set(dir.cube.cp);
+  rCo[0].set(dir.cube.co);
+  rEp[0].set(dir.cube.ep);
+  rEo[0].set(dir.cube.eo);
+  let curBaseCp = rCp[0];
+  let curBaseCo = rCo[0];
+  let curBaseEp = rEp[0];
+
+  function checkT1Leaf(tw: number, cp: number, ts: number, sl: number, last: number): void {
+    if (work >= workBudget) return;
+    let maxK = getBestLen() - 1 - rLen - d1;
+    if (maxK > capK) maxK = capK;
+    if (maxK < 0) return;
+    work += T1_LEAF_UNIT;
+    const pC = T1_C8_R2S[cp];
+    const c0 = pC >>> 3; const cs0 = pC & 7;
+    const hC = T1_C8_D[c0 * 2187 + TW_CONJ8[(tw << 3) | cs0]];
+    if (hC > maxK) return;
+    const p3 = T1_3ST_R2S[ts];
+    const s30 = p3 >>> 3; const s3s0 = p3 & 7;
+    const h3 = T1_3ST_D[s30 * 2187 + TW_CONJ8[(tw << 3) | s3s0]];
+    if (h3 > maxK) return;
+    const pSE = T1_SFT_R2S[sl];
+    const se0 = pSE >>> 3; const ses0 = pSE & 7;
+    const hSE = T1_SFT_D[se0 * 2187 + TW_CONJ8[(tw << 3) | ses0]];
+    if (hSE > maxK) return;
+
+    work += T1_REPLAY_UNIT;
+    if (work >= workBudget) return;
+    const remNodes = (((workBudget - work) / T1_NODE_UNIT) | 0) + 1;
+    const nCap = remNodes < leafNodeCap ? remNodes : leafNodeCap;
+    const res = t1IDAFast(
+      curBaseCp, curBaseCo, curBaseEp, d1, tw,
+      c0, cs0, hC, s30, s3s0, h3, se0, ses0, hSE,
+      ts, maxK, last, nCap,
+    );
+    work += res.nodes * T1_NODE_UNIT;
+    if (res.sol) {
+      const full = Array.from(_p1Mvs.slice(0, d1)).concat(res.sol);
+      const suffix: number[] = [];
+      for (let i = rLen - 1; i >= 0; i--) suffix.push(rMoves[i]);
+      onFound(full, suffix, dir);
+    }
+  }
+
+  function p1DFS(depth: number, togo: number, fl: number, tw: number, cp: number, ts: number, sl: number, last: number): void {
+    if (work >= workBudget) return;
+    const next = NEXT1[last];
+    const fb = fl * 18;
+    const tb = tw * 18;
+    const cb = cp * 18;
+    const tsb = ts * 18;
+    const slb = sl * 18;
+    if (togo === 2) {
+      for (let i = 0; i < next.length; i++) {
+        const m = next[i];
+        const nfl = FLM[fb + m];
+        if (nfl === FLIP_F) {
+          const mf = MOVE_FACE[m];
+          if (mf === 2 || mf === 5) continue;
+          const tw1 = TWM[tb + m]; const cp1 = CPM18[cb + m]; const ts1 = TSM18[tsb + m]; const sl1 = SLM18[slb + m];
+          _p1Mvs[depth] = m;
+          const tb1 = tw1 * 18; const cb1 = cp1 * 18; const tsb1 = ts1 * 18; const slb1 = sl1 * 18;
+          _p1Mvs[depth + 1] = 6; checkT1Leaf(TWM[tb1 + 6], CPM18[cb1 + 6], TSM18[tsb1 + 6], SLM18[slb1 + 6], 2);
+          _p1Mvs[depth + 1] = 8; checkT1Leaf(TWM[tb1 + 8], CPM18[cb1 + 8], TSM18[tsb1 + 8], SLM18[slb1 + 8], 2);
+          if (work >= workBudget || rLen + d1 >= getBestLen()) return;
+        } else if (nfl === FLIP_B) {
+          const mf = MOVE_FACE[m];
+          if (mf === 5) continue;
+          const tw1 = TWM[tb + m]; const cp1 = CPM18[cb + m]; const ts1 = TSM18[tsb + m]; const sl1 = SLM18[slb + m];
+          _p1Mvs[depth] = m;
+          const tb1 = tw1 * 18; const cb1 = cp1 * 18; const tsb1 = ts1 * 18; const slb1 = sl1 * 18;
+          _p1Mvs[depth + 1] = 15; checkT1Leaf(TWM[tb1 + 15], CPM18[cb1 + 15], TSM18[tsb1 + 15], SLM18[slb1 + 15], 5);
+          _p1Mvs[depth + 1] = 17; checkT1Leaf(TWM[tb1 + 17], CPM18[cb1 + 17], TSM18[tsb1 + 17], SLM18[slb1 + 17], 5);
+          if (work >= workBudget || rLen + d1 >= getBestLen()) return;
+        }
+      }
+      return;
+    }
+    const nrem = togo - 1;
+    for (let i = 0; i < next.length; i++) {
+      const m = next[i];
+      const nfl = FLM[fb + m];
+      if (FLIP_PRUN_NT1[nfl] > nrem) continue;
+      _p1Mvs[depth] = m;
+      p1DFS(depth + 1, nrem, nfl, TWM[tb + m], CPM18[cb + m], TSM18[tsb + m], SLM18[slb + m], MOVE_FACE[m]);
+      if (work >= workBudget || rLen + d1 >= getBestLen()) return;
+    }
+  }
+
+  function startP1(cpArr: Int8Array, coArr: Int8Array, epArr: Int8Array, eoArr: Int8Array): void {
+    work++;
+    if (work >= workBudget) return;
+    const fl0 = flipOf(eoArr);
+    if (d1 === 0) {
+      if (fl0 !== 0) return;
+      curBaseCp = cpArr; curBaseCo = coArr; curBaseEp = epArr;
+      checkT1Leaf(twistOf(coArr), cornerPermOf(cpArr), threeSliceOf(epArr), sliceFullOf(epArr), 6);
+      return;
+    }
+    if (d1 === 1) {
+      if (fl0 !== FLIP_F && fl0 !== FLIP_B) return;
+      curBaseCp = cpArr; curBaseCo = coArr; curBaseEp = epArr;
+      const tw0 = twistOf(coArr); const cp0 = cornerPermOf(cpArr);
+      const ts0 = threeSliceOf(epArr); const sl0 = sliceFullOf(epArr);
+      const tb = tw0 * 18; const cb = cp0 * 18; const tsb = ts0 * 18; const slb = sl0 * 18;
+      if (fl0 === FLIP_F) {
+        _p1Mvs[0] = 6; checkT1Leaf(TWM[tb + 6], CPM18[cb + 6], TSM18[tsb + 6], SLM18[slb + 6], 2);
+        _p1Mvs[0] = 8; checkT1Leaf(TWM[tb + 8], CPM18[cb + 8], TSM18[tsb + 8], SLM18[slb + 8], 2);
+      } else {
+        _p1Mvs[0] = 15; checkT1Leaf(TWM[tb + 15], CPM18[cb + 15], TSM18[tsb + 15], SLM18[slb + 15], 5);
+        _p1Mvs[0] = 17; checkT1Leaf(TWM[tb + 17], CPM18[cb + 17], TSM18[tsb + 17], SLM18[slb + 17], 5);
+      }
+      return;
+    }
+    if (FLIP_PRUN_NT1[fl0] > d1) return;
+    curBaseCp = cpArr; curBaseCo = coArr; curBaseEp = epArr;
+    p1DFS(0, d1, fl0, twistOf(coArr), cornerPermOf(cpArr), threeSliceOf(epArr), sliceFullOf(epArr), 6);
+  }
+
+  function recR(depth: number, nextFace: number): void {
+    if (work >= workBudget || rLen + d1 >= getBestLen()) return;
+    const cand = depth === rLen - 1 ? PREV_NON_T1[nextFace] : PREV1[nextFace];
+    const pCp = rCp[depth]; const pCo = rCo[depth]; const pEp = rEp[depth]; const pEo = rEo[depth];
+    const nCp = rCp[depth + 1]; const nCo = rCo[depth + 1]; const nEp = rEp[depth + 1]; const nEo = rEo[depth + 1];
+    for (let i = 0; i < cand.length; i++) {
+      const m = cand[i];
+      const mcp = MOV_CP[m]; const mco = MOV_CO[m]; const mep = MOV_EP[m]; const meo = MOV_EO[m];
+      for (let j = 0; j < 8; j++) { const c = pCp[j]; nCp[j] = mcp[c]; nCo[j] = MOD3_6[mco[c] + pCo[j]]; }
+      for (let j = 0; j < 12; j++) { const e = pEp[j]; nEp[j] = mep[e]; nEo[j] = meo[e] ^ pEo[j]; }
+      rMoves[depth] = m;
+      if (depth === rLen - 1) startP1(nCp, nCo, nEp, nEo);
+      else recR(depth + 1, MOVE_FACE[m]);
+      if (work >= workBudget || rLen + d1 >= getBestLen()) return;
+    }
+  }
+
+  if (rLen === 0) startP1(rCp[0], rCo[0], rEp[0], rEo[0]);
+  else recR(0, 6);
+  return work;
+}
+
+// ------------------------------------------ unified dual-subgroup batch solver
+const STAGES_G1_S12: [number, number, number][] = [
   [0, 0, 11], [1, 0, 10], [2, 0, 9], [3, 0, 8], [4, 0, 7],
   [0, 12, 12], [1, 11, 11], [2, 10, 10], [3, 9, 9], [4, 8, 8], [5, 0, 7],
 ];
 
-type Pass2Stage = { tier: number; r: number; minD1: number; maxD1: number; dirCap: number };
-const PASS2_STAGES: Pass2Stage[] = [
-  // Tier 0: S = 13 (r = 0..5, cheapest first)
+type G1Stage = { tier: number; r: number; minD1: number; maxD1: number; dirCap: number };
+type T1Stage = { tier: number; S: number; r: number; capK: number; leafCap: number; dirCap: number };
+
+const G1_PASS2_STAGES: G1Stage[] = [
+  // G1 Tier 0: S = 13 (r = 0..5, cheapest first)
   { tier: 0, r: 4, minD1: 9, maxD1: 9, dirCap: 2100000 },
   { tier: 0, r: 3, minD1: 10, maxD1: 10, dirCap: 2100000 },
   { tier: 0, r: 2, minD1: 11, maxD1: 11, dirCap: 2100000 },
   { tier: 0, r: 1, minD1: 12, maxD1: 12, dirCap: 2100000 },
   { tier: 0, r: 5, minD1: 8, maxD1: 8, dirCap: 2400000 },
   { tier: 0, r: 0, minD1: 13, maxD1: 13, dirCap: 2100000 },
-  // Tier 1: S = 13 center windows [7..10] & [8..11] via r = 6, d1 = 0..7!
-  { tier: 1, r: 6, minD1: 0, maxD1: 7, dirCap: 5500000 },
-  // Tier 2: S = 14 (r = 4, 3, 2, 5, 1, 0) if work remains
+  // G1 Tier 1: r = 6, d1 <= 7
+  { tier: 1, r: 6, minD1: 0, maxD1: 7, dirCap: 3500000 },
+  // G1 Tier 2: S = 14 if work remains
   { tier: 2, r: 4, minD1: 10, maxD1: 10, dirCap: 3000000 },
   { tier: 2, r: 3, minD1: 11, maxD1: 11, dirCap: 3000000 },
   { tier: 2, r: 2, minD1: 12, maxD1: 12, dirCap: 3000000 },
@@ -1218,10 +2063,60 @@ const PASS2_STAGES: Pass2Stage[] = [
   { tier: 2, r: 0, minD1: 14, maxD1: 14, dirCap: 3000000 },
 ];
 
-// Total deterministic work budget per cube (Pass 1 + Pass 2 combined):
-// 16,000,000 units/cube = 160M units for 10 cubes (~21s search + ~5s build = ~26-27s total,
-// comfortably under 50% of the 60s wall budget with >2x safety margin).
-const WORK_PER_CUBE = 16000000;
+const T1_PASS2_STAGES: T1Stage[] = [
+  // T1 Tier 0: S = 7, S = 6, S = 5 (capK = 11, highest pts/sec)
+  { tier: 0, S: 7, r: 3, capK: 11, leafCap: 50000, dirCap: 6000000 },
+  { tier: 0, S: 7, r: 2, capK: 11, leafCap: 50000, dirCap: 6000000 },
+  { tier: 0, S: 7, r: 1, capK: 11, leafCap: 50000, dirCap: 6000000 },
+  { tier: 0, S: 7, r: 0, capK: 11, leafCap: 50000, dirCap: 8000000 },
+  { tier: 0, S: 6, r: 3, capK: 11, leafCap: 50000, dirCap: 4000000 },
+  { tier: 0, S: 6, r: 2, capK: 11, leafCap: 50000, dirCap: 4000000 },
+  { tier: 0, S: 6, r: 1, capK: 11, leafCap: 50000, dirCap: 4000000 },
+  { tier: 0, S: 6, r: 0, capK: 11, leafCap: 50000, dirCap: 4000000 },
+  { tier: 0, S: 5, r: 2, capK: 11, leafCap: 50000, dirCap: 3000000 },
+  { tier: 0, S: 5, r: 1, capK: 11, leafCap: 50000, dirCap: 3000000 },
+  { tier: 0, S: 5, r: 0, capK: 11, leafCap: 50000, dirCap: 3000000 },
+  // T1 Tier 1: S = 8 (capK = 10)
+  { tier: 1, S: 8, r: 4, capK: 10, leafCap: 50000, dirCap: 4000000 },
+  { tier: 1, S: 8, r: 3, capK: 10, leafCap: 50000, dirCap: 4000000 },
+  { tier: 1, S: 8, r: 2, capK: 10, leafCap: 50000, dirCap: 4000000 },
+  { tier: 1, S: 8, r: 1, capK: 10, leafCap: 50000, dirCap: 4000000 },
+  { tier: 1, S: 8, r: 0, capK: 10, leafCap: 50000, dirCap: 6000000 },
+];
+
+// Unified priority ordering across G1 & T1 by expected points per second:
+//   0: G1 S=13 on >=19 cubes (drops ~50% of 19mv cubes before T1 runs!)
+//   1: T1 S=7,6,5 on 17..18 cubes (0.1-1.0 s/cube, huge pts/sec!)
+//   2: G1 S=13 r=4 (cheapest single G1 S=13 stage, ~0.75 s/cube) on 18mv cubes
+//   3: T1 S=7 on remaining >=19 cubes (~3.5-5 s/cube, cracks G1-missed 19mv cubes!)
+//   4: G1 S=13 (r=3,2,1,5,0) on remaining 18mv cubes
+//   5: T1 S=8 on 17..18 cubes (0.4-1.4 s/cube)
+//   6: G1 S=13 on 17mv cubes
+//   7: G1 r=6 on >=17 cubes
+//   8: T1 S=8 on remaining >=19 cubes
+//   9: G1 S=13 & r=6 on 16mv cubes
+//  10: G1 S=14 on >=17 cubes
+//  11: G1 S=14 on 16mv cubes
+function g1EffTier(stg: G1Stage, bestLen: number): number {
+  if (bestLen <= 16) return stg.tier === 2 ? 11 : 9;
+  if (stg.tier === 0) {
+    if (bestLen >= 19) return 0;
+    if (bestLen === 18) return stg.r === 4 ? 2 : 4;
+    return 6;
+  }
+  if (stg.tier === 1) return 7;
+  return 10;
+}
+
+function t1EffTier(stg: T1Stage, bestLen: number): number {
+  if (bestLen <= 16) return 99;
+  if (stg.tier === 0) return bestLen >= 19 ? 3 : 1;
+  return bestLen >= 19 ? 8 : 5;
+}
+
+// Total deterministic work budget per cube (Pass 1 + Pass 2 G1+T1 combined):
+// 23,500,000 units/cube = 235M units for 10 cubes (~32-34s search + ~6.6s build ~ 38-41s).
+const WORK_PER_CUBE = 23500000;
 const PASS1_DIR_CAP = 1800000;
 
 type CubeState = {
@@ -1269,10 +2164,10 @@ function solveAll(entries: { id: string; facelets: string }[]): Map<string, numb
   // Pass 1: Fast S <= 12 Sliding G1 Window on every cube
   for (const st of states) {
     const onFound = makeOnFound(st);
-    for (const [rLen, minD1, maxD1] of STAGES_S12) {
+    for (const [rLen, minD1, maxD1] of STAGES_G1_S12) {
       if (minD1 + rLen >= st.bestLen) continue;
       for (const dir of st.dirs) {
-        const used = runStage(dir, rLen, minD1, maxD1, () => st.bestLen, onFound, PASS1_DIR_CAP);
+        const used = runG1Stage(dir, rLen, minD1, maxD1, () => st.bestLen, onFound, PASS1_DIR_CAP);
         remWork -= used;
       }
     }
@@ -1281,44 +2176,92 @@ function solveAll(entries: { id: string; facelets: string }[]): Map<string, numb
       st.bestLen = 31;
       for (const dir of st.dirs) {
         if (st.bestSol !== null) break;
-        const used = runStage(dir, 0, 0, 12, () => st.bestLen, onFound, 3000000);
+        const used = runG1Stage(dir, 0, 0, 12, () => st.bestLen, onFound, 3000000);
         remWork -= used;
       }
     }
   }
 
-  // Pass 2: Spend remaining global work budget deterministically on hardest cubes first,
-  // prioritized by (effectiveTier ASC, bestLen DESC, stageIdx ASC, index ASC).
-  const stageIdx = new Int32Array(states.length);
+  // Pass 2: Spend remaining global work budget deterministically across independent G1 & T1
+  // stage cursors, prioritized by (effTier ASC, bestLen DESC, stageIdx ASC, index ASC).
+  const g1Idx = new Int32Array(states.length);
+  const t1Idx = new Int32Array(states.length);
   while (remWork > 0) {
     let bestI = -1;
+    let bestKind = 0; // 0 = G1, 1 = T1
     let bestEffTier = 99;
+    let bestStagePos = 0;
+
     for (let i = 0; i < states.length; i++) {
-      if (stageIdx[i] >= PASS2_STAGES.length) continue;
-      if (states[i].bestLen <= 15) continue;
-      const stg = PASS2_STAGES[stageIdx[i]];
-      // Let all >=17 cubes finish Tier 0 & 1 before spending them on <=16 cubes
-      const effTier = stg.tier * 2 + (states[i].bestLen <= 16 ? 1 : 0);
-      if (
-        bestI < 0 ||
-        effTier < bestEffTier ||
-        (effTier === bestEffTier && states[i].bestLen > states[bestI].bestLen) ||
-        (effTier === bestEffTier && states[i].bestLen === states[bestI].bestLen && stageIdx[i] < stageIdx[bestI])
-      ) {
-        bestI = i;
-        bestEffTier = effTier;
+      const len = states[i].bestLen;
+      if (len <= 15) continue;
+
+      // Advance G1 cursor past stages that cannot beat current bestLen
+      while (g1Idx[i] < G1_PASS2_STAGES.length) {
+        const g = G1_PASS2_STAGES[g1Idx[i]];
+        if (g.minD1 + g.r >= len) { g1Idx[i]++; continue; }
+        break;
+      }
+      if (g1Idx[i] < G1_PASS2_STAGES.length) {
+        const eff = g1EffTier(G1_PASS2_STAGES[g1Idx[i]], len);
+        if (
+          bestI < 0 ||
+          eff < bestEffTier ||
+          (eff === bestEffTier && len > states[bestI].bestLen) ||
+          (eff === bestEffTier && len === states[bestI].bestLen && g1Idx[i] < bestStagePos)
+        ) {
+          bestI = i; bestKind = 0; bestEffTier = eff; bestStagePos = g1Idx[i];
+        }
+      }
+
+      // Advance T1 cursor past stages whose maxK exceeds capK or cannot beat bestLen
+      if (len >= 17) {
+        while (t1Idx[i] < T1_PASS2_STAGES.length) {
+          const t = T1_PASS2_STAGES[t1Idx[i]];
+          if (len - 1 - t.S > t.capK || t.S >= len) { t1Idx[i]++; continue; }
+          break;
+        }
+        if (t1Idx[i] < T1_PASS2_STAGES.length) {
+          const eff = t1EffTier(T1_PASS2_STAGES[t1Idx[i]], len);
+          if (
+            eff < 99 && (
+              bestI < 0 ||
+              eff < bestEffTier ||
+              (eff === bestEffTier && len > states[bestI].bestLen) ||
+              (eff === bestEffTier && len === states[bestI].bestLen && t1Idx[i] < bestStagePos)
+            )
+          ) {
+            bestI = i; bestKind = 1; bestEffTier = eff; bestStagePos = t1Idx[i];
+          }
+        }
       }
     }
+
     if (bestI < 0) break;
     const st = states[bestI];
-    const stg = PASS2_STAGES[stageIdx[bestI]++];
-    if (stg.minD1 + stg.r >= st.bestLen) continue;
     const onFound = makeOnFound(st);
-    for (const dir of st.dirs) {
-      if (remWork <= 0) break;
-      const cap = remWork < stg.dirCap ? remWork : stg.dirCap;
-      const used = runStage(dir, stg.r, stg.minD1, stg.maxD1, () => st.bestLen, onFound, cap);
-      remWork -= used;
+
+    if (bestKind === 0) {
+      const stg = G1_PASS2_STAGES[g1Idx[bestI]++];
+      if (stg.minD1 + stg.r >= st.bestLen) continue;
+      for (const dir of st.dirs) {
+        if (remWork <= 0) break;
+        const cap = remWork < stg.dirCap ? remWork : stg.dirCap;
+        const used = runG1Stage(dir, stg.r, stg.minD1, stg.maxD1, () => st.bestLen, onFound, cap);
+        remWork -= used;
+      }
+    } else {
+      const stg = T1_PASS2_STAGES[t1Idx[bestI]++];
+      const d1 = stg.S - stg.r;
+      if (st.bestLen - 1 - stg.S > stg.capK || stg.S >= st.bestLen) continue;
+      for (const dir of st.dirs) {
+        if (remWork <= 0) break;
+        if (stg.r === d1 && dir.isInv) continue;
+        if (st.bestLen - 1 - stg.S > stg.capK || stg.S >= st.bestLen) break;
+        const cap = remWork < stg.dirCap ? remWork : stg.dirCap;
+        const used = runT1Stage(dir, stg.r, d1, stg.capK, stg.leafCap, () => st.bestLen, onFound, cap);
+        remWork -= used;
+      }
     }
   }
 
@@ -1330,7 +2273,8 @@ function solveAll(entries: { id: string; facelets: string }[]): Map<string, numb
 const IN_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-buildTables();
+buildG1Tables();
+buildT1Tables();
 const ids = readdirSync(IN_DIR).sort();
 const entries = ids.map((id) => ({
   id,

@@ -82,3 +82,24 @@
 ## 待主会话做的事（提交前，已更新）
 
 - 2026-12-06 08:05 定时任务 rubiks-cube-submit-20261206 将执行提交（已更新为新版 main.ts 候选）；流程同上：开赛后创建 GitHub 仓库 yiihxie/rubiks-cube-solver，推 main.ts、LICENSE、.makefun/owner.json（BUILD-BRIEF.md / BUILD-LOG.md 可一并推），设 About（topics 含 makefun；homepage 为赏金页），从 kit 目录提交（不带 --bundle、不带 --recording）。
+
+## 提交（2026-12-06 08:23 北京时间，定时任务 rubiks-cube-submit-20261206）
+- 比赛已开赛（08:00 北京时间 = 00:00 UTC）；kit check（--worktree / 克隆核验）5 passed、0 failed，15 skipped，5 项 at submission 由站点在提交时核验。
+- GitHub 公开空仓库 yiihxie/rubiks-cube-solver 于开赛后创建（浏览器任务，Secure Vault 登录）；推送经陛下批准卡批准，push-files 提交 commit fad80c7671259b92f56a516d21a616cc2582f2d4（main，2026-12-06T00:18:41Z），含 main.ts（1,344 行、46,740 字节）、LICENSE、.makefun/owner.json、BUILD-BRIEF.md、BUILD-LOG.md；克隆回读核验 HEAD 一致、文件齐全（另有平台初始化空 README.md，初始 commit e8b7336a）。
+- About 已设：topics 含 makefun；homepage https://make.fun/bounty/rubiks-cube-solver-01-run-20261206（浏览器任务核验）。
+- 提交（不带 --bundle、不带 --recording）：`node cli/makefun.mjs submit --competition rubiks-cube-solver-01-run-20261206 --repo-url https://github.com/yiihxie/rubiks-cube-solver --commit fad80c7671259b92f56a516d21a616cc2582f2d4 --title "Rubik's Cube Solver" --keypair ~/workspace/make-fun/makefun-keypair.json`
+- 结果：accepted（HTTP 202），submission 01a248bc-3448-7009-924d-1641dae835d3，server_time 2026-12-06T00:23:43.410Z；站点 checks  verdict：passed（stage checked）。practice 集 grade-local 819,047（baseline 585,405，+39.9%），平均 17.10 步。
+- claim code：AF-JPTGH-Q89YE-2DK50-A29ZR（仅记此处，勿入聊天与记忆）
+- 结果 2026-12-29 出；截稿 2026-12-08 08:00 北京时间。
+
+## 第二轮优化与重交（2026-12-06，agy gemini-4-neon-xhigh，换算法）
+
+陛下 08:40–08:42 三令：可以再改→再攻一轮调反重力最强模型→这一版研究用别的算法。
+
+- 新算法：滑动 Thistlethwaite T1 子群窗口（`<U,D,R,L,F2,B2>`）叠加在冠军的滑动 G1 窗口之上，双子群共享 PDB 表、统一确定性预算调度；不是调参。候选 ~/workspace/make-fun/opt2/main-v5-dual.ts（2,288 行、81,875 字节）。
+- **practice 集 grade-local（--driver process）：总分 832,254**（冠军 819,047，**+13,207**，+1.6%），平均 **16.90 步**（冠军 17.10）；i007 19→18 步（+6,479）、i008 18→17 步（+6,728）；10/10 已答。
+- 新鲜集：CANON-30 843,744（+4,574）、FRESH-50 819,901（+4,822）、新鲜 80 合计 828,842（+4,729），9 批 5 胜 4 平、**0 退步**；DEEP-10 平均 18.40 步（Superflip 最优 20 步）。
+- 耗时 38.0–44.7 秒（60 秒内，最差批次 44.66 秒）、峰值内存约 354MB（512MB 内）；L1 regrade reproduced byte for byte；kit check 5 passed、0 failed。
+- **主会话独立复核**：grade-local 复跑 practice 集，总分 **832,254 分毫不差**（action_log_sha256 014c5307d9d69267e804cf6ee92452b5ee324e5e654a2158083ccaa77f346568 与 agy 报的一致）。
+- 冠军版已备份至 ~/workspace/make-fun/opt2/main-champion-backup.ts（46,740 字节）；全记录见 ~/workspace/make-fun/opt2/FINDINGS-AGY2.md。
+- 陛下 12:03 点选「换 v5 重交」；Force_Last 规则下新提交顶掉冠军版。
