@@ -103,3 +103,29 @@
 - **主会话独立复核**：grade-local 复跑 practice 集，总分 **832,254 分毫不差**（action_log_sha256 014c5307d9d69267e804cf6ee92452b5ee324e5e654a2158083ccaa77f346568 与 agy 报的一致）。
 - 冠军版已备份至 ~/workspace/make-fun/opt2/main-champion-backup.ts（46,740 字节）；全记录见 ~/workspace/make-fun/opt2/FINDINGS-AGY2.md。
 - 陛下 12:03 点选「换 v5 重交」；Force_Last 规则下新提交顶掉冠军版。
+
+## 重交（2026-12-06 12:05 北京时间）
+- 推送（经陛下批准卡批准）：main.ts + BUILD-LOG.md 推上 main 分支，新 commit `022c0de1be8b929dfabb5e5e28c47ae5bf150141`；main.ts blob SHA 与本地一致；其余文件未动，About 未动。
+- kit check（--worktree）：5 passed、0 failed、15 skipped、5 项 at submission。
+- 提交（不带 --bundle、不带 --recording）：`node cli/makefun.mjs submit --competition rubiks-cube-solver-01-run-20261206 --repo-url https://github.com/yiihxie/rubiks-cube-solver --commit 022c0de1be8b929dfabb5e5e28c47ae5bf150141 --title "Rubik's Cube Solver" --keypair ~/workspace/make-fun/makefun-keypair.json`
+- 结果：accepted（HTTP 202），submission `01a24987-7b54-7255-b0fa-a7c97d4b8368`，server_time 2026-12-06T04:05:45.412Z；`makefun status` 核实 stage **checked**，全部检查通过（仓库、执照、commit_in_repo、entry_size 103,438 字节、security_audit 均 pass），outcome 未定，dev 评分进行中。
+- claim code：AF-8A054-E2VTT-YRJ0J-NQ1N9（仅记此处，勿入聊天与记忆）
+- 截稿 2026-12-08 08:00 北京时间；结果 2026-12-29 出。
+
+## 第四轮优化与重交（2026-12-06，agy gemini-4-neon-xhigh，换算法）
+
+陛下 15:12 改令：v6 暂不交，继续优化、换算法。硬门：practice 严格超 832,254；新鲜集相对 v5 零退步；本机 standalone practice <60 秒、目标 ≤50 秒；内存 <512MB；逐字节确定性；kit check 5 passed。
+
+- 新算法：双向 phase-1 窗口 MITM——子群右陪集坐标性质使 phase-1 前缀后半段只依赖目标子群、与输入魔方无关，预建静态反向表（B_G1(b=6) 0.12 秒建表、3.83MB；B_URF(b=5) 0.02 秒、2.18MB），一次建表供全部 10 题共用；叠加 128KB Bloom 旁路 FST2、MITM 使 G1 S=14 首次可行、Route M 缓存引擎免费增益。WORK_PER_CUBE 从 v5 的 23.5M、v6 的 32.5M 降到 18,000,000。候选 ~/workspace/make-fun/opt2/main-v7-mitm.ts（127,114 字节）。
+- **practice 集 grade-local（--driver process）：总分 838,982**（v5 的 832,254，**+6,728**，与 v6 持平），平均 **16.80 步**；i003 18→17 步；10/10 已答。
+- 新鲜集：CANON-30 845,903（+2,159 vs v5）、FRESH-50 822,386（+2,485 vs v5 和 v6）、新鲜 80 合计 831,205（+2,363 vs v5，+1,553 vs v6），**0 退步**；DEEP-10 平均 18.40 步（Superflip 最优 20 步）。
+- 耗时：盒上 grade-local 24.2–24.5 秒（v5 29.7–29.8 秒、v6 31.5–32.9 秒）；**本机 standalone 39 秒**（v6 62–65 秒超时，死结解开）；峰值内存 371.5–386.2MB（512MB 内）；L1 regrade reproduced byte for byte；kit check 5 passed、0 failed。
+- **主会话独立复核**：本机 standalone 39 秒，逐题步数 18, 16, 17, 16, 18, 15, 18, 17, 17, 16 与盒上完全一致，按公式总分 838,982 分毫不差；kit check（--worktree）亲手复跑 5 passed、0 failed。
+- 落选候选 main-v7-mitm-jt1.ts：practice 同为 838,982，但 CANON-30 843,352、新鲜 80 合计 828,695（低于 v5 的 828,842，未过验收门），不采用。v6-tri 仍留作备选（opt2/main-v6-tri.ts）。
+- v5 已备份至 ~/workspace/make-fun/opt2/main-v5-dual.ts；全记录见 ~/workspace/make-fun/opt2/FINDINGS-AGY4.md。
+- 陛下 18:30 点选「换 v7 重交」；Force_Last 规则下新提交顶掉 v5。
+
+## 重交（2026-12-06 18:30 北京时间）
+- 推送（经陛下批准卡批准）：main.ts（v7-mitm，127,114 字节）+ BUILD-LOG.md 推上 main 分支，新 commit ``；main.ts blob SHA 与本地一致；其余文件未动，About 未动。
+- kit check（--worktree）：5 passed、0 failed、15 skipped、5 项 at submission。
+- 提交（不带 --bundle、不带 --recording）：`node cli/makefun.mjs submit --competition rubiks-cube-solver-01-run-20261206 --repo-url https://github.com/yiihxie/rubiks-cube-solver --commit <sha> --title "Rubik's Cube Solver" --keypair ~/workspace/make-fun/makefun-keypair.json`
